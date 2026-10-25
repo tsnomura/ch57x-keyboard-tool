@@ -80,7 +80,7 @@ Simply download the [latest release from GitHub](https://github.com/kriomant/ch5
 
 ### If you are on Windows
 
-Install [USBDK](https://github.com/daynix/UsbDk/releases).
+No driver is needed: keyboard is programmed through standard HID API.
 
 ## Usage
 
@@ -114,6 +114,21 @@ You may also get list of supported key names using:
 ```sh
 ./ch57x-keyboard-tool upload your-config.yaml
 ```
+
+### Back up current configuration (Windows only)
+
+Keyboard can't report its configuration, but you can record what it emits:
+
+```sh
+./ch57x-keyboard-tool capture --rows 1 --columns 3 --knobs 1 -o backup.yaml
+```
+
+Press each button and turn/press each knob (by one step) when asked.
+Use another keyboard to skip an action (Enter) or abort (Esc).
+Captured keys also reach the focused window, so skip dangerous actions
+like `alt-f4` and write them manually.
+Delays and macros longer than a single key press burst can't be told apart reliably,
+so review resulting file before uploading it back.
 
 ### Permissions on Linux
 
@@ -237,7 +252,7 @@ Advanced options, you don't have to use this normally:
 | --------------------------- | --------------------------- | ---------------- |
 | `--vendor-id <VENDOR_ID>`   | Vendor ID of the keyboard   | Default: `4489`  |
 | `--product-id <PRODUCT_ID>` | Product ID of the keyboard  | Default: `34960` |
-| `--address <ADDRESS>`       | Address of the keyboard     |                  |
+| `--path <PATH>`             | HID device path             |                  |
 
 **⚠️ The ability to override the vendor/product ID does not mean that you can use this utility to program arbitrary keyboards!**
 

@@ -1,3 +1,4 @@
+mod capture;
 mod config;
 mod keyboard;
 mod options;
@@ -5,7 +6,7 @@ mod parse;
 
 use std::io::{BufReader, Read, StdinLock};
 
-use crate::config::{Config, KeyboardModel, DeviceInfo};
+use crate::config::{Config, KeyboardModel};
 use crate::keyboard::{
     k884x, k8890, k8850_4x4, Keyboard, KnobAction, MediaCode, Modifier,
     WellKnownCode,
@@ -14,15 +15,14 @@ use crate::options::{Command, LedCommand, TestLedCommand};
 use crate::{keyboard::Key, options::Options};
 
 use anyhow::{Result, anyhow, ensure};
+use hidapi::{DeviceInfo, HidApi, HidDevice};
 use indoc::indoc;
 use itertools::Itertools;
 use log::debug;
 use options::{ConfigParams, DevelOptions};
-use rusb::{Context, Device, DeviceDescriptor, DeviceHandle, TransferType};
 
 use anyhow::Context as _;
 use clap::Parser as _;
-use rusb::UsbContext as _;
 use strum::EnumMessage as _;
 use strum::IntoEnumIterator as _;
 
@@ -74,7 +74,7 @@ fn main() -> Result<()> {
             let (buttons, knobs) = (config.rows * config.columns, config.knobs);
             let layers = config.render().context("render mapping config")?;
 
-            let (handle, endpoint, model) = open_device(&options.devel_options, configured_model)?;
+            let (device, model) = open_device(&options.devel_options, configured_model)?;
             if configured_model.is_none() {
                 eprintln!(
                     "⚠️ Configuration file does not specify `model`. This field will be required in a future version. Add `model: {model}`."
@@ -107,18 +107,35 @@ fn main() -> Result<()> {
             }
 
             // Send all accumulated data to device
-            send_to_device(&handle, endpoint, &output)?;
+            send_to_device(&device, &output)?;
         }
 
         Command::Led(LedCommand { model, mut args }) => {
-            let (handle, endpoint, model) = open_device(&options.devel_options, model)?;
+            let (device, model) = open_device(&options.devel_options, model)?;
             // TODO: fix this dirty hack
             let mut keyboard = create_driver(model, 0, 0)?;
             let mut output = Vec::new();
 
             args.insert(0, "led".to_string());
             keyboard.set_led(&args, &mut output)?;
-            send_to_device(&handle, endpoint, &output)?;
+            send_to_device(&device, &output)?;
+        }
+
+        Command::Capture(params) => {
+            let target = match (options.devel_options.vendor_id, options.devel_options.product_id) {
+                (Some(vid), Some(pid)) => vec![(vid, pid)],
+                (vid, pid) => KeyboardModel::all_supported_vid_pid().into_iter()
+                    .filter(|(v, p)| vid.is_none_or(|vid| vid == *v) && pid.is_none_or(|pid| pid == *p))
+                    .collect(),
+            };
+            let config = capture::capture(&params, target)?;
+            match &params.output {
+                Some(path) => {
+                    std::fs::write(path, &config).context("write config file")?;
+                    eprintln!("config is written to {}", path.to_string_lossy());
+                }
+                None => print!("{config}"),
+            }
         }
 
         Command::TestLed(TestLedCommand { model, mut args }) => {
@@ -137,74 +154,16 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn find_interface_and_endpoint(
-    device: &Device<Context>,
-    interface_num: Option<u8>,
-    endpoint_addr: u8,
-) -> Result<(u8, u8)> {
-    let conf_desc = device
-        .config_descriptor(0)
-        .context("get config #0 descriptor")?;
-
-    // Get the numbers of interfaces to explore
-    let interface_nums = match interface_num {
-        Some(iface_num) => vec![iface_num],
-        None => conf_desc.interfaces().map(|iface| iface.number()).collect(),
-    };
-
-    for iface_num in interface_nums {
-        debug!("Probing interface {iface_num}");
-
-        // Look for an interface with the given number
-        let intf = conf_desc
-            .interfaces()
-            .find(|iface| iface_num == iface.number())
-            .ok_or_else(|| {
-                anyhow!(
-                    "interface #{} not found, interface numbers:\n{:#?}",
-                    iface_num,
-                    conf_desc.interfaces().map(|i| i.number()).format(", ")
-                )
-            })?;
-
-        // Check that it's a HID device
-        let intf_desc = intf.descriptors().exactly_one().map_err(|_| {
-            anyhow!(
-                "only one interface descriptor is expected, got:\n{:#?}",
-                intf.descriptors().format("\n")
-            )
-        })?;
-
-        // Look for suitable endpoints
-        if let Some(endpt_desc) = intf_desc.endpoint_descriptors().find(|ep| {
-            ep.transfer_type() == TransferType::Interrupt && ep.address() == endpoint_addr
-        }) {
-            debug!("Found endpoint {endpt_desc:?}");
-            if intf_desc.class_code() == 0x03
-                && intf_desc.sub_class_code() == 0x00
-                && intf_desc.protocol_code() == 0x00
-            {
-                return Ok((iface_num, endpt_desc.address()));
-            } else {
-                debug!("unexpected interface parameters: {:#?}", intf_desc);
-            }
-        }
-    }
-
-    Err(anyhow!("No valid interface/endpoint combination found!"))
-}
-
-fn send_to_device(handle: &DeviceHandle<Context>, endpoint: u8, output: &[u8]) -> Result<()> {
-    use std::time::Duration;
-    use log::debug;
-
-    const DEFAULT_TIMEOUT: Duration = Duration::from_millis(100);
-
+fn send_to_device(device: &HidDevice, output: &[u8]) -> Result<()> {
     // Process output buffer in 64-byte chunks
     for chunk in output.chunks(64) {
         debug!("send: {:02x?}", chunk);
-        let written = handle.write_interrupt(endpoint, chunk, DEFAULT_TIMEOUT)?;
-        ensure!(written == chunk.len(), "not all data written");
+        // Each message starts with report ID (0x03) followed by 63 bytes of data,
+        // while HID output report has 64 data bytes, so pad it.
+        let mut report = [0u8; 65];
+        report[..chunk.len()].copy_from_slice(chunk);
+        let written = device.write(&report).context("write to HID device")?;
+        ensure!(written == report.len(), "not all data written");
     }
     Ok(())
 }
@@ -212,33 +171,19 @@ fn send_to_device(handle: &DeviceHandle<Context>, endpoint: u8, output: &[u8]) -
 fn open_device(
     devel_options: &DevelOptions,
     configured_model: Option<KeyboardModel>,
-) -> Result<(DeviceHandle<Context>, u8, KeyboardModel)> {
-    // Find USB device based on the configured model or product id
-    let (device, desc, info) = find_device(devel_options, configured_model).context("find USB device")?;
+) -> Result<(HidDevice, KeyboardModel)> {
+    let api = HidApi::new().context("initialize HID API")?;
 
-    ensure!(
-        desc.num_configurations() == 1,
-        "only one device configuration is expected"
-    );
+    // Find HID device based on the configured model or product id
+    let (info, model) = find_device(&api, devel_options, configured_model).context("find HID device")?;
+    let device = info.open_device(&api).context("open HID device")?;
 
-    // Find correct endpoint
-    let (intf_num, endpt_addr) = find_interface_and_endpoint(
-        &device,
-        devel_options.interface_number,
-        devel_options.endpoint_address.unwrap_or(info.preferred_endpoint),
-    )?;
+    // Initialize device. Vendor tool sends empty report with ID 0x03 the same way.
+    let mut init = [0u8; 64];
+    init[0] = 0x03;
+    send_to_device(&device, &init)?;
 
-    // Open device.
-    let mut handle = device.open().context("open USB device")?;
-    let _ = handle.set_auto_detach_kernel_driver(true);
-    handle
-        .claim_interface(intf_num)
-        .context("claim interface")?;
-
-    // Initialize device.
-    send_to_device(&handle, endpt_addr, &[0u8; 64])?;
-
-    Ok((handle, endpt_addr, info.model))
+    Ok((device, model))
 }
 
 fn create_driver(model: KeyboardModel, buttons: u8, knobs: u8) -> Result<Box<dyn Keyboard>> {
@@ -256,47 +201,52 @@ fn create_driver(model: KeyboardModel, buttons: u8, knobs: u8) -> Result<Box<dyn
     Ok(keyboard)
 }
 
-fn find_device(
+fn find_device<'a>(
+    api: &'a HidApi,
     devel_options: &DevelOptions,
     configured_model: Option<KeyboardModel>,
-) -> Result<(Device<Context>, DeviceDescriptor, DeviceInfo)> {
-    let options = vec![
-        #[cfg(windows)] rusb::UsbOption::use_usbdk(),
-    ];
-    let usb_context = rusb::Context::with_options(&options)?;
-
+) -> Result<(&'a DeviceInfo, KeyboardModel)> {
     let mut found = vec![];
-    for device in usb_context.devices().context("get USB device list")?.iter() {
-        let desc = device.device_descriptor().context("get USB device info")?;
+    for info in api.device_list() {
+        let path = info.path().to_string_lossy();
         debug!(
-            "Bus {:03} Device {:03} ID {:04x}:{:04x}",
-            device.bus_number(),
-            device.address(),
-            desc.vendor_id(),
-            desc.product_id()
+            "ID {:04x}:{:04x} interface {} usage {:04x}:{:04x} path {}",
+            info.vendor_id(),
+            info.product_id(),
+            info.interface_number(),
+            info.usage_page(),
+            info.usage(),
+            path
         );
 
-        let device_address = (device.bus_number(), device.address());
-        if let Some(address) = devel_options.address && device_address != address {
+        if let Some(wanted) = &devel_options.path && path != wanted.as_str() {
             continue;
         }
 
+        // Keyboard exposes several HID interfaces (keyboard, mouse, media keys),
+        // configuration is accepted by vendor-defined one only.
+        match devel_options.interface_number {
+            Some(num) if info.interface_number() != num => continue,
+            None if info.usage_page() < 0xff00 => continue,
+            _ => {}
+        }
+
         if let Some(vid) = devel_options.vendor_id {
-            if desc.vendor_id() != vid {
+            if info.vendor_id() != vid {
                 continue;
             }
         }
 
         if let Some(pid) = devel_options.product_id {
-            if desc.product_id() != pid {
+            if info.product_id() != pid {
                 continue;
             }
         }
 
         let models = if let Some(model) = configured_model {
             let supported_pairs = model.supported_vid_pid();
-            let device_vid = desc.vendor_id();
-            let device_pid = desc.product_id();
+            let device_vid = info.vendor_id();
+            let device_pid = info.product_id();
 
             let supported = match (devel_options.vendor_id, devel_options.product_id) {
                 (Some(_), Some(_)) => {
@@ -321,21 +271,16 @@ fn find_device(
                 continue;
             }
 
-            vec![model.device_info(device_vid, device_pid).ok_or_else(|| anyhow!(
-                "No known preferred endpoint for device {:04x}:{:04x}. \
-                 Use --endpoint-address to specify it.",
-                device_vid,
-                device_pid
-            ))?]
+            vec![model]
         } else {
-            let models = KeyboardModel::from_vid_pid(desc.vendor_id(), desc.product_id());
+            let models = KeyboardModel::from_vid_pid(info.vendor_id(), info.product_id());
             if models.is_empty() {
                 continue;
             }
             models
         };
 
-        found.push((device, desc, models));
+        found.push((info, models));
     }
 
     match found.len() {
@@ -343,9 +288,9 @@ fn find_device(
             "CH57x keyboard device not found. Use --vendor-id and/or --product-id to override."
         )),
         1 => {
-            let (device, desc, models) = found.pop().unwrap();
+            let (info, models) = found.pop().unwrap();
             if models.len() == 1 {
-                return Ok((device, desc, models[0]));
+                return Ok((info, models[0]));
             }
 
             Err(anyhow!(indoc! {"
@@ -355,18 +300,18 @@ fn find_device(
                 * or provide `--model` argument for 'led' command
                 Possible values inferred from product ID: {}
                 If you are not sure which model to use, just try each and find one which works.
-            "}, models.iter().map(|info| format!("{}", info.model)).join("\n")))
+            "}, models.iter().map(|model| format!("{model}")).join("\n")))
         }
         _ => {
             Err(anyhow!(indoc! {"
                 Several compatible devices are found.
                 Unfortunately, this model of keyboard doesn't have serial number.
-                So specify USB address using --address option.
+                So specify HID device path using --path option.
 
-                Addresses:
+                Paths:
                 {}
             "}, found.iter()
-                     .map(|(device, _, _)| format!("{}:{}", device.bus_number(), device.address()))
+                     .map(|(info, _)| info.path().to_string_lossy())
                      .join("\n")))
         }
     }

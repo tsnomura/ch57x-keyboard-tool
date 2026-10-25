@@ -11,7 +11,7 @@ repository = "https://github.com/kriomant/ch57x-keyboard-tool.git"
 documentation = "https://docs.rs/crate/ch57x-keyboard-tool"
 
 [dependencies]
-rusb = "0.9"
+hidapi = { version = "2", features = ["windows-native"] }
 anyhow = "1.0"
 clap = { version = "4.0", features = ["derive"] }
 log = "0.4"
@@ -25,6 +25,14 @@ nom = "7.1"
 strum = "0.24"
 strum_macros = "0.24"
 indoc = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+  "Win32_UI_Input",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [package.metadata.release]
 pre-release-replacements = [

@@ -173,12 +173,6 @@ pub fn r#macro(s: &str) -> IResult<&str, Macro> {
     parser(s)
 }
 
-pub fn address(s: &str) -> IResult<&str, (u8, u8)> {
-    let byte = || map_res(digit1, u8::from_str);
-    let mut parser = separated_pair(byte(), char(':'), byte());
-    parser(s)
-}
-
 /// Parses string with given parser ensuring that whole input is consumed.
 pub fn parse<I, O, E, P>(parser: P, input: I) -> std::result::Result<O, E>
 where

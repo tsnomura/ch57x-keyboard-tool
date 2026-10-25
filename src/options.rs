@@ -3,7 +3,6 @@ use std::num::ParseIntError;
 
 use clap::{Args, Parser, Subcommand};
 use crate::config::KeyboardModel;
-use crate::parse;
 
 #[derive(Parser)]
 pub struct Options {
@@ -23,14 +22,12 @@ pub struct DevelOptions {
     #[arg(long, value_parser=hex_or_decimal)]
     pub product_id: Option<u16>,
 
-    #[arg(long, value_parser=parse_address)]
-    pub address: Option<(u8, u8)>,
+    /// HID device path (use when several compatible devices are connected)
+    #[arg(long)]
+    pub path: Option<String>,
 
     #[arg(long)]
-    pub endpoint_address: Option<u8>,
-
-    #[arg(long)]
-    pub interface_number: Option<u8>,
+    pub interface_number: Option<i32>,
 }
 
 pub fn hex_or_decimal(s: &str) -> Result<u16, ParseIntError>
@@ -41,10 +38,6 @@ pub fn hex_or_decimal(s: &str) -> Result<u16, ParseIntError>
         #[allow(clippy::from_str_radix_10)] // For consistency with code above
         u16::from_str_radix(s, 10)
     }
-}
-
-fn parse_address(s: &str) -> std::result::Result<(u8, u8), nom::error::Error<String>> {
-    parse::from_str(parse::address, s)
 }
 
 #[derive(Subcommand)]
@@ -61,6 +54,9 @@ pub enum Command {
     /// Select LED backlight mode
     Led(LedCommand),
 
+    /// Record what keyboard emits on each button/knob and print it as config
+    Capture(CaptureParams),
+
     /// Test LED mode specification without device initialization (hidden command)
     #[command(hide = true)]
     TestLed(TestLedCommand),
@@ -71,6 +67,33 @@ pub struct ConfigParams {
     /// Path to config file to upload.
     /// If not given, read from stdin.
     pub config_path: Option<OsString>,
+}
+
+#[derive(Parser)]
+pub struct CaptureParams {
+    /// Number of button rows (in normal orientation)
+    #[arg(long)]
+    pub rows: u8,
+
+    /// Number of button columns (in normal orientation)
+    #[arg(long)]
+    pub columns: u8,
+
+    /// Number of knobs
+    #[arg(long)]
+    pub knobs: u8,
+
+    /// Number of layers to capture
+    #[arg(long, default_value_t = 1)]
+    pub layers: u8,
+
+    /// Time without events after which action is considered complete, in milliseconds
+    #[arg(long, default_value_t = 500)]
+    pub quiet_ms: u64,
+
+    /// Path to write config to. If not given, write to stdout.
+    #[arg(long, short)]
+    pub output: Option<OsString>,
 }
 
 #[derive(Parser)]

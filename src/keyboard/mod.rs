@@ -63,17 +63,17 @@ pub enum Modifier {
     Ctrl,
     #[strum(serialize="shift")]
     Shift,
-    #[strum(serialize="alt", serialize="opt")]
+    #[strum(to_string="alt", serialize="opt")]
     Alt,
-    #[strum(serialize="win", serialize="cmd")]
+    #[strum(to_string="win", serialize="cmd")]
     Win,
     #[strum(serialize="rctrl")]
     RightCtrl,
     #[strum(serialize="rshift")]
     RightShift,
-    #[strum(serialize="ralt", serialize="ropt")]
+    #[strum(to_string="ralt", serialize="ropt")]
     RightAlt,
-    #[strum(serialize="rwin", serialize="rcmd")]
+    #[strum(to_string="rwin", serialize="rcmd")]
     RightWin,
 }
 
@@ -304,6 +304,7 @@ impl Display for Accord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, Display)]
+#[strum(serialize_all="lowercase")]
 #[strum(ascii_case_insensitive)]
 #[repr(u8)]
 pub enum MouseModifier {
@@ -341,7 +342,7 @@ impl Display for MouseAction {
                 write!(f, "drag({},{},{})", buttons.iter().format("+"), dx, dy)?;
             }
             MouseAction::Click(buttons) => {
-                write!(f, "{}", buttons.iter().format("+"))?;
+                write!(f, "click({})", buttons.iter().format("+"))?;
             }
             MouseAction::Wheel(value) => {
                 write!(f, "wheel({})", value)?;
