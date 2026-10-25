@@ -13,7 +13,7 @@ pub struct Options {
     pub devel_options: DevelOptions,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[clap(version, next_help_heading = "Internal options (use with caution)")]
 pub struct DevelOptions {
     #[arg(long, value_parser=hex_or_decimal)]

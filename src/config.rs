@@ -1,10 +1,13 @@
+use std::fmt::Write as _;
+
 use anyhow::{bail, ensure, Result};
+use itertools::Itertools as _;
 use serde::Deserialize;
 use strum_macros::{Display, EnumString};
 
 use crate::keyboard::{Macro, KeyboardEvent};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub model: Option<KeyboardModel>,
     pub orientation: Orientation,
@@ -15,7 +18,46 @@ pub struct Config {
     pub layers: Vec<Layer>,
 }
 
+fn yaml_macro(m: &Option<Macro>) -> String {
+    match m {
+        Some(m) => format!("\"{m}\""),
+        None => "null".to_string(),
+    }
+}
+
 impl Config {
+    /// Serializes config to YAML, `header` is added as comment.
+    pub fn to_yaml(&self, header: &str) -> String {
+        let mut out = String::new();
+        for line in header.lines() {
+            writeln!(out, "# {line}").unwrap();
+        }
+        match self.model {
+            Some(model) => writeln!(out, "model: {model}").unwrap(),
+            None => out.push_str("# model: <unknown, set it before upload>\n"),
+        }
+        writeln!(out, "orientation: {}", self.orientation.as_str()).unwrap();
+        writeln!(out, "rows: {}\ncolumns: {}\nknobs: {}", self.rows, self.columns, self.knobs).unwrap();
+        out.push_str("layers:\n");
+        for layer in &self.layers {
+            out.push_str("  - buttons:\n");
+            for row in &layer.buttons {
+                writeln!(out, "      - [{}]", row.iter().map(yaml_macro).join(", ")).unwrap();
+            }
+            if layer.knobs.is_empty() {
+                out.push_str("    knobs: []\n");
+            } else {
+                out.push_str("    knobs:\n");
+            }
+            for knob in &layer.knobs {
+                writeln!(out, "      - ccw: {}", yaml_macro(&knob.ccw)).unwrap();
+                writeln!(out, "        press: {}", yaml_macro(&knob.press)).unwrap();
+                writeln!(out, "        cw: {}", yaml_macro(&knob.cw)).unwrap();
+            }
+        }
+        out
+    }
+
     /// Validates config and renders it to flat list of macros for buttons
     /// and knobs taking orientation into account.
     pub fn render(self) -> Result<Vec<FlatLayer>> {
@@ -112,15 +154,24 @@ impl Orientation {
     pub fn is_horizontal(self) -> bool {
         self == Orientation::Normal || self == Orientation::UpsideDown
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Orientation::Normal => "normal",
+            Orientation::UpsideDown => "upsidedown",
+            Orientation::Clockwise => "clockwise",
+            Orientation::CounterClockwise => "counterclockwise",
+        }
+    }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Layer {
     pub buttons: Vec<Vec<Option<Macro>>>,
     pub knobs: Vec<Knob>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Knob {
     pub ccw: Option<Macro>,
     pub press: Option<Macro>,
@@ -236,6 +287,36 @@ mod tests {
             ],
         };
         config.render().unwrap();
+    }
+
+    #[test]
+    fn yaml_round_trip() {
+        let config = Config {
+            model: Some(KeyboardModel::Ch57x_2),
+            orientation: Orientation::Clockwise,
+            rows: 1,
+            columns: 3,
+            knobs: 1,
+            layers: vec![Layer {
+                buttons: vec![
+                    vec![Some("ctrl-c".parse().unwrap())],
+                    vec![None],
+                    vec![Some("click".parse().unwrap())],
+                ],
+                knobs: vec![Knob {
+                    ccw: Some("volumedown".parse().unwrap()),
+                    press: Some("mute".parse().unwrap()),
+                    cw: Some("wheel(-1)".parse().unwrap()),
+                }],
+            }],
+        };
+        let yaml = config.to_yaml("header\nsecond line");
+        assert!(yaml.starts_with("# header\n# second line\n"));
+        let parsed: Config = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(parsed.orientation, Orientation::Clockwise);
+        assert_eq!(parsed.layers[0].buttons, config.layers[0].buttons);
+        assert_eq!(parsed.layers[0].knobs[0].cw, config.layers[0].knobs[0].cw);
+        parsed.render().unwrap();
     }
 
     #[test]

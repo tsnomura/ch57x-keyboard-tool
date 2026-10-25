@@ -4,12 +4,10 @@
 //! is to press every button, rotate every knob and record generated events.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
 use anyhow::{Result, bail};
 use strum::IntoEnumIterator as _;
 
-use crate::config::KeyboardModel;
 use crate::keyboard::{
     Accord, Code, KeyboardEvent, Macro, MacroOptions, MediaCode, Modifier, Modifiers,
     MouseAction, MouseButtons, MouseEvent, MouseModifier, WellKnownCode,
@@ -174,52 +172,54 @@ pub fn events_to_macro(events: &[InputEvent], is_rotation: bool) -> Result<(Opti
     Ok((Some(Macro::Keyboard(KeyboardEvent(MacroOptions::default(), accords))), warnings))
 }
 
-/// Captured macros for single layer, in config order.
-pub struct CapturedLayer {
-    pub buttons: Vec<Vec<Option<Macro>>>,
-    /// ccw, press, cw for each knob
-    pub knobs: Vec<[Option<Macro>; 3]>,
+/// What to do with pending capture, requested by caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Finish action without macro.
+    Skip,
+    /// Stop capturing.
+    Abort,
 }
 
-fn yaml_macro(m: &Option<Macro>) -> String {
-    match m {
-        Some(m) => format!("\"{m}\""),
-        None => "null".to_string(),
-    }
+/// Which devices to listen to.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// Macro keyboard with one of given VID/PID pairs. Enter and Escape on
+    /// other keyboards mean `Control::Skip` and `Control::Abort`.
+    MacroKeyboard(Vec<(u16, u16)>),
+    /// Any keyboard except ones with given VID/PID pairs. Used to enter
+    /// key combinations with regular keyboard.
+    OtherKeyboards(Vec<(u16, u16)>),
 }
 
-pub fn render_config(model: Option<KeyboardModel>, rows: u8, columns: u8, knobs: u8, layers: &[CapturedLayer]) -> String {
-    let mut out = String::new();
-    out.push_str("# Captured with `ch57x-keyboard-tool capture`.\n");
-    out.push_str("# null means nothing was emitted (or action was skipped).\n");
-    match model {
-        Some(model) => writeln!(out, "model: {model}").unwrap(),
-        None => out.push_str("# model: <unknown, set it before upload>\n"),
-    }
-    out.push_str("orientation: normal\n");
-    writeln!(out, "rows: {rows}\ncolumns: {columns}\nknobs: {knobs}").unwrap();
-    out.push_str("layers:\n");
-    for layer in layers {
-        out.push_str("  - buttons:\n");
-        for row in &layer.buttons {
-            writeln!(out, "      - [{}]", row.iter().map(yaml_macro).collect::<Vec<_>>().join(", ")).unwrap();
-        }
-        if layer.knobs.is_empty() {
-            out.push_str("    knobs: []\n");
-        } else {
-            out.push_str("    knobs:\n");
-        }
-        for [ccw, press, cw] in &layer.knobs {
-            writeln!(out, "      - ccw: {}", yaml_macro(ccw)).unwrap();
-            writeln!(out, "        press: {}", yaml_macro(press)).unwrap();
-            writeln!(out, "        cw: {}", yaml_macro(cw)).unwrap();
-        }
-    }
-    out
+/// Result of capturing single action.
+#[derive(Debug, Default)]
+pub struct Captured {
+    pub macro_: Option<Macro>,
+    /// Things which can't be represented exactly.
+    pub warnings: Vec<String>,
 }
 
 #[cfg(windows)]
-pub use self::windows::capture;
+pub use self::windows::{CaptureSession, capture};
+
+#[cfg(not(windows))]
+pub struct CaptureSession;
+
+#[cfg(not(windows))]
+impl CaptureSession {
+    pub fn new(_source: Source, _quiet: std::time::Duration) -> Result<Self> {
+        bail!("capture is supported on Windows only")
+    }
+
+    pub fn capture_action(&mut self, _is_rotation: bool, _poll: &mut dyn FnMut() -> Option<Control>) -> Result<Option<Captured>> {
+        unreachable!()
+    }
+
+    pub fn detected_model(&self) -> Option<crate::config::KeyboardModel> {
+        unreachable!()
+    }
+}
 
 #[cfg(not(windows))]
 pub fn capture(_params: &crate::options::CaptureParams, _target: Vec<(u16, u16)>) -> Result<String> {
@@ -231,7 +231,7 @@ mod windows {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Result, bail, ensure};
+    use anyhow::{Result, anyhow, bail, ensure};
     use log::debug;
     use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM};
     use windows_sys::Win32::System::Console::{
@@ -239,16 +239,16 @@ mod windows {
     };
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, GetRawInputDeviceInfoW, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-        RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
-        RegisterRawInputDevices,
+        RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEHID, RIM_TYPEKEYBOARD,
+        RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
         MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WM_INPUT,
     };
 
-    use super::{CapturedLayer, InputEvent, events_to_macro, render_config};
-    use crate::config::KeyboardModel;
+    use super::{Captured, Control, InputEvent, Source, events_to_macro};
+    use crate::config::{Config, KeyboardModel, Knob, Layer, Orientation};
     use crate::keyboard::{Macro, MouseButton, MouseButtons};
     use crate::options::CaptureParams;
 
@@ -373,21 +373,25 @@ mod windows {
     enum Received {
         /// Event from keyboard being captured.
         Target(InputEvent),
-        /// Enter pressed on other keyboard.
-        Skip,
-        /// Escape pressed on other keyboard.
-        Abort,
+        Control(Control),
     }
 
     struct RawInput {
         hwnd: HWND,
-        target: Vec<(u16, u16)>,
+        source: Source,
         devices: HashMap<isize, Option<(u16, u16)>>,
         detected: Option<(u16, u16)>,
+        warnings: Vec<String>,
     }
 
+    const RAW_INPUT_USAGES: [(u16, u16); 3] = [
+        (0x01, 0x06), // keyboard
+        (0x01, 0x02), // mouse
+        (0x0c, 0x01), // consumer control
+    ];
+
     impl RawInput {
-        fn new(target: Vec<(u16, u16)>) -> Result<Self> {
+        fn new(source: Source) -> Result<Self> {
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             let hwnd = unsafe {
                 CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0,
@@ -395,11 +399,7 @@ mod windows {
             };
             ensure!(!hwnd.is_null(), "create message window: {}", std::io::Error::last_os_error());
 
-            let devices = [
-                (0x01, 0x06), // keyboard
-                (0x01, 0x02), // mouse
-                (0x0c, 0x01), // consumer control
-            ].map(|(page, usage)| RAWINPUTDEVICE {
+            let devices = RAW_INPUT_USAGES.map(|(page, usage)| RAWINPUTDEVICE {
                 usUsagePage: page,
                 usUsage: usage,
                 dwFlags: RIDEV_INPUTSINK,
@@ -414,23 +414,29 @@ mod windows {
                 bail!("register raw input devices: {err}");
             }
 
-            Ok(Self { hwnd, target, devices: HashMap::new(), detected: None })
+            Ok(Self { hwnd, source, devices: HashMap::new(), detected: None, warnings: vec![] })
         }
 
-        fn is_target(&mut self, device: HANDLE) -> Option<(u16, u16)> {
-            let target = &self.target;
+        /// Returns VID/PID of device, if known.
+        fn device_id(&mut self, device: HANDLE) -> Option<(u16, u16)> {
             *self.devices.entry(device as isize).or_insert_with(|| {
+                // Injected input has no device.
                 let name = device_name(device)?;
                 let id = parse_vid_pid(&name);
                 debug!("raw input device {name} -> {id:04x?}");
-                id.filter(|id| target.contains(id))
+                id
             })
         }
 
         /// Waits for next event, returns `None` on timeout.
-        fn next(&mut self, timeout: Option<Duration>) -> Result<Option<Received>> {
+        /// `poll` is called periodically and may interrupt waiting.
+        fn next(&mut self, timeout: Option<Duration>, poll: &mut dyn FnMut() -> Option<Control>) -> Result<Option<Received>> {
             let deadline = timeout.map(|t| Instant::now() + t);
             loop {
+                if let Some(control) = poll() {
+                    return Ok(Some(Received::Control(control)));
+                }
+
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 while unsafe { PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) } != 0 {
                     let received = if msg.message == WM_INPUT {
@@ -468,21 +474,26 @@ mod windows {
             ensure!(len != u32::MAX, "get raw input data: {}", std::io::Error::last_os_error());
             let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
 
-            let id = self.is_target(raw.header.hDevice);
+            let id = self.device_id(raw.header.hDevice);
+            let is_target = match &self.source {
+                Source::MacroKeyboard(ids) => id.is_some_and(|id| ids.contains(&id)),
+                // Only keys are recorded from regular keyboards.
+                Source::OtherKeyboards(ids) => raw.header.dwType == RIM_TYPEKEYBOARD && id.is_none_or(|id| !ids.contains(&id)),
+            };
 
             if raw.header.dwType == RIM_TYPEKEYBOARD {
                 let kb = unsafe { raw.data.keyboard };
                 let down = kb.Flags & RI_KEY_BREAK == 0;
                 debug!("keyboard {id:04x?} make=0x{:x} flags=0x{:x} vkey=0x{:x}", kb.MakeCode, kb.Flags, kb.VKey);
 
-                let Some(id) = id else {
+                if !is_target {
                     // Other keyboards are used to control capture process.
-                    return Ok(match kb.VKey {
-                        VK_RETURN if down => Some(Received::Skip),
-                        VK_ESCAPE if down => Some(Received::Abort),
+                    return Ok(match (&self.source, kb.VKey) {
+                        (Source::MacroKeyboard(_), VK_RETURN) if down => Some(Received::Control(Control::Skip)),
+                        (Source::MacroKeyboard(_), VK_ESCAPE) if down => Some(Received::Control(Control::Abort)),
                         _ => None,
                     });
-                };
+                }
 
                 let usage = if kb.VKey == VK_PAUSE || kb.Flags & RI_KEY_E1 != 0 {
                     // Pause is sent as E1 1D 45 sequence.
@@ -491,16 +502,18 @@ mod windows {
                     scan_code_to_usage(kb.MakeCode, kb.Flags & RI_KEY_E0 != 0)
                 };
                 let Some(usage) = usage else {
-                    if kb.MakeCode != 0x2a && kb.MakeCode != 0x36 {
-                        eprintln!("  ⚠️ unknown scan code 0x{:x} (flags 0x{:x}), ignored", kb.MakeCode, kb.Flags);
+                    if kb.MakeCode != 0x2a && kb.MakeCode != 0x36 && down {
+                        self.warnings.push(format!("unknown scan code 0x{:x} (flags 0x{:x}), ignored", kb.MakeCode, kb.Flags));
                     }
                     return Ok(None);
                 };
-                self.detected = Some(id);
+                if id.is_some() {
+                    self.detected = id;
+                }
                 return Ok(Some(Received::Target(InputEvent::Key { usage, down })));
             }
 
-            if id.is_none() {
+            if !is_target {
                 return Ok(None);
             }
             self.detected = id;
@@ -548,44 +561,77 @@ mod windows {
 
     impl Drop for RawInput {
         fn drop(&mut self) {
-            unsafe { DestroyWindow(self.hwnd) };
+            // Registration is per-process, so remove it to let other sessions
+            // be created later.
+            let devices = RAW_INPUT_USAGES.map(|(page, usage)| RAWINPUTDEVICE {
+                usUsagePage: page,
+                usUsage: usage,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: std::ptr::null_mut(),
+            });
+            unsafe {
+                RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, size_of::<RAWINPUTDEVICE>() as u32);
+                DestroyWindow(self.hwnd);
+            }
         }
     }
 
-    /// Waits for user action and returns resulting macro.
-    /// `Ok(None)` means action is skipped, error means capture is aborted.
-    fn capture_action(input: &mut RawInput, quiet: Duration, is_rotation: bool) -> Result<Option<Macro>> {
-        let mut events = vec![];
-        loop {
-            let timeout = if events.is_empty() { None } else { Some(quiet) };
-            match input.next(timeout)? {
-                None => break,
-                Some(Received::Target(event)) => {
-                    if !events.is_empty() || event.is_start() {
-                        events.push(event);
+    /// Records actions one by one. Must be used on thread which created it.
+    pub struct CaptureSession {
+        input: RawInput,
+        quiet: Duration,
+    }
+
+    impl CaptureSession {
+        /// `quiet` is time without events after which action is considered complete.
+        pub fn new(source: Source, quiet: Duration) -> Result<Self> {
+            Ok(Self { input: RawInput::new(source)?, quiet })
+        }
+
+        /// Waits for user action and returns resulting macro.
+        /// Returns `Ok(None)` if capture is aborted.
+        pub fn capture_action(&mut self, is_rotation: bool, poll: &mut dyn FnMut() -> Option<Control>) -> Result<Option<Captured>> {
+            let mut events = vec![];
+            loop {
+                let timeout = if events.is_empty() { None } else { Some(self.quiet) };
+                match self.input.next(timeout, poll)? {
+                    None => break,
+                    Some(Received::Target(event)) => {
+                        if !events.is_empty() || event.is_start() {
+                            events.push(event);
+                        }
                     }
+                    Some(Received::Control(Control::Skip)) if events.is_empty() => {
+                        return Ok(Some(Captured::default()));
+                    }
+                    Some(Received::Control(Control::Abort)) => return Ok(None),
+                    Some(Received::Control(Control::Skip)) => {}
                 }
-                Some(Received::Skip) if events.is_empty() => return Ok(None),
-                Some(Received::Abort) => bail!("capture aborted"),
-                Some(Received::Skip) => {}
+            }
+
+            debug!("captured events: {events:?}");
+            let (macro_, mut warnings) = events_to_macro(&events, is_rotation)?;
+            warnings.splice(0..0, self.input.warnings.drain(..));
+            Ok(Some(Captured { macro_, warnings }))
+        }
+
+        /// Waits for `Control::Skip`, returns `false` if aborted.
+        fn wait_for_skip(&mut self, poll: &mut dyn FnMut() -> Option<Control>) -> Result<bool> {
+            loop {
+                match self.input.next(None, poll)? {
+                    Some(Received::Control(Control::Skip)) => return Ok(true),
+                    Some(Received::Control(Control::Abort)) => return Ok(false),
+                    _ => {}
+                }
             }
         }
 
-        debug!("captured events: {events:?}");
-        let (macro_, warnings) = events_to_macro(&events, is_rotation)?;
-        for warning in warnings {
-            eprintln!("  ⚠️ {warning}");
-        }
-        Ok(macro_)
-    }
-
-    fn wait_for_enter(input: &mut RawInput) -> Result<()> {
-        loop {
-            match input.next(None)? {
-                Some(Received::Skip) => return Ok(()),
-                Some(Received::Abort) => bail!("capture aborted"),
-                _ => {}
-            }
+        /// Model of keyboard events were received from.
+        pub fn detected_model(&self) -> Option<KeyboardModel> {
+            self.input.detected.and_then(|(vid, pid)| {
+                let models = KeyboardModel::from_vid_pid(vid, pid);
+                (models.len() == 1).then(|| models[0])
+            })
         }
     }
 
@@ -593,9 +639,19 @@ mod windows {
         m.as_ref().map_or("(nothing)".to_string(), |m| m.to_string())
     }
 
+    /// Interactive capture in console, returns config as YAML.
     pub fn capture(params: &CaptureParams, target: Vec<(u16, u16)>) -> Result<String> {
-        let quiet = Duration::from_millis(params.quiet_ms);
-        let mut input = RawInput::new(target)?;
+        let mut session = CaptureSession::new(Source::MacroKeyboard(target), Duration::from_millis(params.quiet_ms))?;
+        let mut no_poll = || None;
+        let aborted = || anyhow!("capture aborted");
+        let mut capture_action = |session: &mut CaptureSession, is_rotation| -> Result<Option<Macro>> {
+            let captured = session.capture_action(is_rotation, &mut no_poll)?.ok_or_else(aborted)?;
+            eprintln!("{}", describe(&captured.macro_));
+            for warning in captured.warnings {
+                eprintln!("  ⚠️ {warning}");
+            }
+            Ok(captured.macro_)
+        };
 
         // Keyboard may send Ctrl+C, it must not kill us.
         unsafe { SetConsoleCtrlHandler(None, 1) };
@@ -608,12 +664,14 @@ mod windows {
             dangerous (alt-f4, win-l, ...), skip it with Enter and write it manually.
         "});
 
-        let result = (|| -> Result<Vec<CapturedLayer>> {
+        let result = (|| -> Result<Vec<Layer>> {
             let mut layers = vec![];
             for layer in 0..params.layers {
                 if params.layers > 1 {
                     eprintln!("== Switch keyboard to layer {} and press Enter on other keyboard", layer + 1);
-                    wait_for_enter(&mut input)?;
+                    if !session.wait_for_skip(&mut || None)? {
+                        return Err(aborted());
+                    }
                 }
 
                 let mut buttons = vec![];
@@ -621,25 +679,24 @@ mod windows {
                     let mut macros = vec![];
                     for column in 0..params.columns {
                         eprint!("Layer {} button row {} column {}: ", layer + 1, row + 1, column + 1);
-                        let m = capture_action(&mut input, quiet, false)?;
-                        eprintln!("{}", describe(&m));
-                        macros.push(m);
+                        macros.push(capture_action(&mut session, false)?);
                     }
                     buttons.push(macros);
                 }
 
                 let mut knobs = vec![];
                 for knob in 0..params.knobs {
-                    let mut actions: [Option<Macro>; 3] = Default::default();
-                    for (i, name) in ["turn counter-clockwise", "press", "turn clockwise"].iter().enumerate() {
+                    let mut action = |name| {
                         eprint!("Layer {} knob {} {}: ", layer + 1, knob + 1, name);
-                        actions[i] = capture_action(&mut input, quiet, i != 1)?;
-                        eprintln!("{}", describe(&actions[i]));
-                    }
-                    knobs.push(actions);
+                        capture_action(&mut session, name != "press")
+                    };
+                    let ccw = action("turn counter-clockwise")?;
+                    let press = action("press")?;
+                    let cw = action("turn clockwise")?;
+                    knobs.push(Knob { ccw, press, cw });
                 }
 
-                layers.push(CapturedLayer { buttons, knobs });
+                layers.push(Layer { buttons, knobs });
             }
             Ok(layers)
         })();
@@ -650,12 +707,18 @@ mod windows {
             SetConsoleCtrlHandler(None, 0);
         }
 
-        let layers = result?;
-        let model = input.detected.and_then(|(vid, pid)| {
-            let models = KeyboardModel::from_vid_pid(vid, pid);
-            (models.len() == 1).then(|| models[0])
-        });
-        Ok(render_config(model, params.rows, params.columns, params.knobs, &layers))
+        let config = Config {
+            model: session.detected_model(),
+            orientation: Orientation::Normal,
+            rows: params.rows,
+            columns: params.columns,
+            knobs: params.knobs,
+            layers: result?,
+        };
+        Ok(config.to_yaml(indoc::indoc! {"
+            Captured with `ch57x-keyboard-tool capture`.
+            null means nothing was emitted (or action was skipped).
+        "}))
     }
 }
 
@@ -741,18 +804,5 @@ mod tests {
     #[test]
     fn nothing() {
         assert_eq!(captured(&[], false), "null");
-    }
-
-    #[test]
-    fn rendered_config_is_valid() {
-        let layers = [CapturedLayer {
-            buttons: vec![vec![Some("ctrl-c".parse().unwrap()), None, Some("click".parse().unwrap())]],
-            knobs: vec![[Some("volumedown".parse().unwrap()), Some("mute".parse().unwrap()), Some("wheel(-1)".parse().unwrap())]],
-        }];
-        let yaml = render_config(Some(KeyboardModel::Ch57x_2), 1, 3, 1, &layers);
-        let config: crate::config::Config = serde_yaml::from_str(&yaml).unwrap();
-        let flat = config.render().unwrap();
-        assert_eq!(flat[0].buttons[1], None);
-        assert_eq!(flat[0].knobs[0].cw, Some("wheel(-1)".parse().unwrap()));
     }
 }
