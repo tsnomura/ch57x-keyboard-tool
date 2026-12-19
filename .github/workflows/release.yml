@@ -1,43 +1,45 @@
----
 name: Release
-
-permissions:
-  contents: write
 
 on:
   push:
     tags:
-      - "v[0-9]+.*"
+      - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
-  create-release:
-    runs-on: ubuntu-latest
+  release-windows:
+    runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/create-gh-release-action@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Checkout
+        uses: actions/checkout@v4
 
-  upload-assets:
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          - target: universal-apple-darwin
-            os: macos-latest
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
 
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/upload-rust-binary-action@v1
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag -replace '^v', ''
+          $stage = "dist/stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/ch57x-keyboard-tool.exe $stage/
+          if (Test-Path example-mapping.yaml) { Copy-Item example-mapping.yaml $stage/ }
+          if (Test-Path README.md) { Copy-Item README.md $stage/ }
+          if (Test-Path LICENSE) { Copy-Item LICENSE $stage/ }
+          $zip = "dist/ch57x-keyboard-tool-$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          bin: ch57x-keyboard-tool
-          locked: true
-          target: ${{ matrix.target }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          include: example-mapping.yaml
+          generate_release_notes: true
+          files: dist/ch57x-keyboard-tool-*-windows-x64.zip
